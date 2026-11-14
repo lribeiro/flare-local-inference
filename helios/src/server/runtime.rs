@@ -322,6 +322,8 @@ impl Drop for Generation {
 struct Incoming {
     _capacity: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     arrival_ns: u64,
+    /// HTTP handler start, used only for metrics. Scheduling keeps `arrival_ns`.
+    metrics_ingress_ns: Option<u64>,
     publications: std::cell::Cell<u64>,
     prompt: Prompt,
     events: async_mpsc::Sender<GenerationEvent>,
@@ -809,6 +811,11 @@ struct Carried {
     /// Most recent output publication time carried across preemption/readmission so
     /// readmitted streams do not inherit stale pre-generation arrival age.
     last_output_ns: Option<u64>,
+    admitted_ns: Option<u64>,
+    first_token_ns: Option<u64>,
+    last_token_ns: Option<u64>,
+    preemptions: u32,
+    prompt_observed: bool,
 }
 
 /// The sampling seed of a preempted request's continuation after `generated` tokens.
@@ -1179,14 +1186,14 @@ impl ModelRuntime {
         let worker_sleep_transitioning = sleep_transitioning.clone();
         let finished = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_finished = finished.clone();
-        let mut metrics =
-            super::metrics::Metrics::new(
-                config.limits.pages,
-                config.contract.cache.page_tokens,
-                config.decode_weight_bytes,
-                config.completion_token_capacity,
-            )
-            .with_device_pages(config.device_pages.unwrap_or(config.limits.pages));
+        let mut metrics = super::metrics::Metrics::new(
+            config.limits.pages,
+            config.contract.cache.page_tokens,
+            config.decode_weight_bytes,
+            config.completion_token_capacity,
+            config.limits.max_sequence_tokens as u64,
+        )
+        .with_device_pages(config.device_pages.unwrap_or(config.limits.pages));
         metrics.engram = collect_engram_stats(&manifest, peers.as_ref());
         metrics.async_transfer_health = collect_async_transfer_health(&manifest, peers.as_ref());
         metrics.persistent_worker = manifest
@@ -1593,30 +1600,45 @@ impl ModelRuntime {
             .wait_timeout_while(finished, timeout, |finished| !*finished);
         self.healthy()
     }
-    pub fn generate(&self, prompt: Prompt) -> Result<Generation> {
-        self.enqueue(prompt, None)
+    pub fn generate(&self, prompt: Prompt, ingress_ns: Option<u64>) -> Result<Generation> {
+        self.enqueue(prompt, None, ingress_ns)
     }
 
     #[cfg(test)]
-    pub(super) fn generate_observed(&self, prompt: Prompt, timestamps: bool) -> Result<Generation> {
-        self.enqueue(prompt, Some(timestamps))
+    pub(super) fn generate_observed(
+        &self,
+        prompt: Prompt,
+        timestamps: bool,
+        ingress_ns: Option<u64>,
+    ) -> Result<Generation> {
+        self.enqueue(prompt, Some(timestamps), ingress_ns)
     }
 
-    fn enqueue(&self, prompt: Prompt, observation: Option<bool>) -> Result<Generation> {
-        self.enqueue_many(vec![prompt], observation, false)
+    fn enqueue(
+        &self,
+        prompt: Prompt,
+        observation: Option<bool>,
+        ingress_ns: Option<u64>,
+    ) -> Result<Generation> {
+        self.enqueue_many(vec![prompt], observation, false, ingress_ns)
             .map(|mut group| group.remove(0))
     }
 
-    pub fn generate_many(&self, prompts: Vec<Prompt>) -> Result<Vec<Generation>> {
-        self.enqueue_many(prompts, None, false)
+    pub fn generate_many(
+        &self,
+        prompts: Vec<Prompt>,
+        ingress_ns: Option<u64>,
+    ) -> Result<Vec<Generation>> {
+        self.enqueue_many(prompts, None, false, ingress_ns)
     }
 
     pub(super) fn generate_for_output(
         &self,
         prompts: Vec<Prompt>,
         observation: Option<bool>,
+        ingress_ns: Option<u64>,
     ) -> Result<Vec<Generation>> {
-        self.enqueue_many(prompts, observation, true)
+        self.enqueue_many(prompts, observation, true, ingress_ns)
     }
 
     fn enqueue_many(
@@ -1624,6 +1646,7 @@ impl ModelRuntime {
         prompts: Vec<Prompt>,
         observation: Option<bool>,
         defer_completion: bool,
+        ingress_ns: Option<u64>,
     ) -> Result<Vec<Generation>> {
         if !self.healthy() {
             return Err(Error::admission(
@@ -1681,6 +1704,7 @@ impl ModelRuntime {
             let incoming = Incoming {
                 _capacity: Some(capacity.clone()),
                 arrival_ns: super::observation::monotonic_ns(),
+                metrics_ingress_ns: ingress_ns,
                 publications: Default::default(),
                 prompt_score_end: if prompt.prompt_logprobs { prompt.tokens.len() } else { 0 },
                 prompt_scored: 0,
@@ -2988,6 +3012,14 @@ impl<'a> Worker<'a> {
             }
             incoming.restore_wait = RestoreWait::default();
             incoming.notify_admission(Ok(()));
+            let admitted_ns = super::observation::monotonic_ns();
+            let live = self.scheduler.request(handle)?;
+            let mut carried = parked.carried;
+            carried.admitted_ns.get_or_insert(admitted_ns);
+            carried.prompt_tokens.get_or_insert(live.prompt_tokens);
+            carried
+                .reused_prompt_tokens
+                .get_or_insert_with(|| live.reused_prompt_tokens());
             self.active[slot] = Some(Active {
                 request: handle,
                 stops: parked.stops,
@@ -2997,7 +3029,7 @@ impl<'a> Worker<'a> {
                 next_image: 0,
                 selected_images,
                 prepared_image: None,
-                carried: parked.carried,
+                carried,
                 checkpoint_accounting: self.scheduler.request(handle)?.checkpoint_accounting(),
                 held_logprobs: parked.held_logprobs,
                 reasoning: parked.reasoning,
@@ -3083,6 +3115,7 @@ impl<'a> Worker<'a> {
         let mut draft_rounds = 0;
         let mut verification_drafts = 0;
         let mut verification_rounds = 0;
+        let mut offered_total = 0;
         if matches!(
             kind,
             GraphKind::Prefill
@@ -3113,6 +3146,7 @@ impl<'a> Worker<'a> {
                             (vector.offered_drafts as usize).min(lane.tokens.saturating_sub(1));
                         verification_drafts += offered as u64;
                         if offered > 0 {
+                            offered_total += offered as u64;
                             accepted += (vector.accepted_drafts as usize).min(offered) as u64;
                             draft_rounds += 1;
                         }
@@ -3132,10 +3166,21 @@ impl<'a> Worker<'a> {
                 completion.speculative_survival.as_ref().map(|rows| rows.as_slice()),
             )?
         };
+        self.metrics.progress(
+            prefill,
+            generated.len(),
+            accepted,
+            draft_rounds,
+            verification_drafts,
+            verification_rounds,
+            offered_total,
+        );
+        if kind.samples() {
+            self.metrics
+                .iteration_tokens(prefill + generated.len() as u64);
+        }
         self.metrics
-            .progress(prefill, generated.len(), accepted, draft_rounds,
-                verification_drafts, verification_rounds);
-        self.metrics.replay_completed(completed_at_ns, completion.timing, prefill);
+            .replay_completed(completed_at_ns, completion.timing, prefill);
         if prefill > 0 && self.store.is_some() {
             self.observe_prefill_rate(&measured_step, prefill, completion.timing);
         }
@@ -3214,6 +3259,7 @@ impl<'a> Worker<'a> {
             let exact_len = live.prompt_tokens + emitted as usize;
             (skipped, emitted, remaining, exact_len)
         };
+        let metrics = self.metrics;
         let finish_guard = |request: &mut Active<'_>,
                             prompt_tokens: usize,
                             emitted: u32,
@@ -3249,10 +3295,14 @@ impl<'a> Worker<'a> {
             } else {
                 (default_reason, default_termination)
             };
+            let prompt_tokens = request.carried.prompt_tokens.unwrap_or(prompt_tokens);
+            let generated_tokens = request.carried.generated_tokens + emitted;
+            let reused_prompt_tokens = request.carried.reused_prompt_tokens.unwrap_or(reused);
+            let finished_ns = super::observation::monotonic_ns();
             request.incoming.emit_finished(GenerationEvent::Finished {
-                prompt_tokens: request.carried.prompt_tokens.unwrap_or(prompt_tokens),
-                generated_tokens: request.carried.generated_tokens + emitted,
-                reused_prompt_tokens: request.carried.reused_prompt_tokens.unwrap_or(reused),
+                prompt_tokens,
+                generated_tokens,
+                reused_prompt_tokens,
                 reason,
                 termination,
                 stop_sequence: request
@@ -3260,6 +3310,15 @@ impl<'a> Worker<'a> {
                     .as_ref()
                     .and_then(|s| s.matched().map(str::to_owned)),
             });
+            record_finished(
+                metrics,
+                request,
+                prompt_tokens as u64,
+                reused_prompt_tokens,
+                generated_tokens as u64,
+                reason,
+                finished_ns,
+            );
         };
         let mut stopped = Vec::new();
         let mut transitions: Vec<(usize, RequestHandle, GrammarPark)> = Vec::new();
@@ -3357,18 +3416,19 @@ impl<'a> Worker<'a> {
                                         .published_output(token.request, completion.fence)?;
                                 }
                                 if stop {
+                                    let prompt_tokens =
+                                        request.carried.prompt_tokens.unwrap_or(prompt_tokens);
+                                    let generated_tokens =
+                                        request.carried.generated_tokens + emitted + 1;
+                                    let reused_prompt_tokens = request
+                                        .carried
+                                        .reused_prompt_tokens
+                                        .unwrap_or(reused);
+                                    let finished_ns = super::observation::monotonic_ns();
                                     request.incoming.emit_finished(GenerationEvent::Finished {
-                                        prompt_tokens: request
-                                            .carried
-                                            .prompt_tokens
-                                            .unwrap_or(prompt_tokens),
-                                        generated_tokens: request.carried.generated_tokens
-                                            + emitted
-                                            + 1,
-                                        reused_prompt_tokens: request
-                                            .carried
-                                            .reused_prompt_tokens
-                                            .unwrap_or(reused),
+                                        prompt_tokens,
+                                        generated_tokens,
+                                        reused_prompt_tokens,
                                         reason: "stop",
                                         termination: crate::output::Termination::UserStop,
                                         stop_sequence: request
@@ -3376,6 +3436,15 @@ impl<'a> Worker<'a> {
                                             .as_ref()
                                             .and_then(|s| s.matched().map(str::to_owned)),
                                     });
+                                    record_finished(
+                                        self.metrics,
+                                        request,
+                                        prompt_tokens as u64,
+                                        reused_prompt_tokens,
+                                        generated_tokens as u64,
+                                        "stop",
+                                        finished_ns,
+                                    );
                                     stopped.push(token.request);
                                 } else {
                                     if budget_after > 0 {
@@ -3528,6 +3597,30 @@ impl<'a> Worker<'a> {
                         continue;
                     }
                 }
+                if position == 0 {
+                    let prompt = request
+                        .carried
+                        .prompt_tokens
+                        .unwrap_or(request.incoming.prompt.tokens.len())
+                        as u64;
+                    let cached = request.carried.reused_prompt_tokens.unwrap_or(0);
+                    if request.carried.first_token_ns.is_none() {
+                        request.carried.first_token_ns = Some(completed_at_ns);
+                        if !request.carried.prompt_observed {
+                            self.metrics.prompt_tokens(prompt, cached);
+                            request.carried.prompt_observed = true;
+                        }
+                        let ingress = request
+                            .incoming
+                            .metrics_ingress_ns
+                            .unwrap_or(request.incoming.arrival_ns);
+                        self.metrics
+                            .first_token(completed_at_ns.saturating_sub(ingress));
+                    } else if let Some(last) = request.carried.last_token_ns {
+                        self.metrics.inter_token(completed_at_ns.saturating_sub(last));
+                    }
+                    request.carried.last_token_ns = Some(completed_at_ns);
+                }
                 request.incoming.observe_token_with(token.token, || {
                     Ok(match request.carried.reused_prompt_tokens {
                         Some(reused) => reused,
@@ -3657,19 +3750,23 @@ impl<'a> Worker<'a> {
                 if stop {
                     let live = self.scheduler.request(token.request)?;
                     let skipped = burst_counts[slot].saturating_sub(positions[slot] as u32);
+                    let prompt_tokens = request
+                        .carried
+                        .prompt_tokens
+                        .unwrap_or(live.prompt_tokens);
+                    let generated_tokens = request.carried.generated_tokens
+                        + live.generated_tokens.saturating_sub(skipped);
+                    let reused_prompt_tokens = request
+                        .carried
+                        .reused_prompt_tokens
+                        .unwrap_or(live.reused_prompt_tokens());
+                    let finished_ns = super::observation::monotonic_ns();
                     request
                         .incoming
                         .emit_finished(GenerationEvent::Finished {
-                            prompt_tokens: request
-                                .carried
-                                .prompt_tokens
-                                .unwrap_or(live.prompt_tokens),
-                            generated_tokens: request.carried.generated_tokens
-                                + live.generated_tokens.saturating_sub(skipped),
-                            reused_prompt_tokens: request
-                                .carried
-                                .reused_prompt_tokens
-                                .unwrap_or(live.reused_prompt_tokens()),
+                            prompt_tokens,
+                            generated_tokens,
+                            reused_prompt_tokens,
                             reason: "stop",
                             termination: crate::output::Termination::UserStop,
                             stop_sequence: request
@@ -3677,6 +3774,15 @@ impl<'a> Worker<'a> {
                                 .as_ref()
                                 .and_then(|s| s.matched().map(str::to_owned)),
                         });
+                    record_finished(
+                        &self.metrics,
+                        request,
+                        prompt_tokens as u64,
+                        reused_prompt_tokens,
+                        generated_tokens as u64,
+                        "stop",
+                        finished_ns,
+                    );
                     stopped.push(token.request);
                 } else if speculative_grammar && !is_open {
                     let grammar_stopped = request
@@ -4062,7 +4168,7 @@ impl<'a> Worker<'a> {
                                 self.metrics
                                     .reasoning_budget_cuts
                                     .fetch_add(1, Ordering::Relaxed);
-                                self.metrics.progress(0, injected.len(), 0, 0, 0, 0);
+                                self.metrics.progress(0, injected.len(), 0, 0, 0, 0, 0);
                             }
                             if !abandon && request.incoming.cancelled.load(Ordering::Acquire) {
                                 continue;
@@ -4121,18 +4227,21 @@ impl<'a> Worker<'a> {
                                 .last_token
                                 .is_some_and(|token| self.config.eos_token_ids.contains(&token));
                         let reason = if user_stop || eos { "stop" } else { "length" };
+                        let prompt_tokens =
+                            request.carried.prompt_tokens.unwrap_or(prompt_tokens);
+                        let generated_tokens =
+                            request.carried.generated_tokens + generated;
+                        let reused_prompt_tokens = request
+                            .carried
+                            .reused_prompt_tokens
+                            .unwrap_or(reused);
+                        let finished_ns = super::observation::monotonic_ns();
                         request
                             .incoming
                             .emit_finished(GenerationEvent::Finished {
-                                prompt_tokens: request
-                                    .carried
-                                    .prompt_tokens
-                                    .unwrap_or(prompt_tokens),
-                                generated_tokens: request.carried.generated_tokens + generated,
-                                reused_prompt_tokens: request
-                                    .carried
-                                    .reused_prompt_tokens
-                                    .unwrap_or(reused),
+                                prompt_tokens,
+                                generated_tokens,
+                                reused_prompt_tokens,
                                 reason,
                                 stop_sequence: request
                                     .text_stops
@@ -4146,6 +4255,15 @@ impl<'a> Worker<'a> {
                                     crate::output::Termination::OutputLimit
                                 },
                             });
+                        record_finished(
+                            &self.metrics,
+                            request,
+                            prompt_tokens as u64,
+                            reused_prompt_tokens,
+                            generated_tokens as u64,
+                            reason,
+                            finished_ns,
+                        );
                         if user_stop {
                             let handle = request.request;
                             self.scheduler.cancel(handle)?;
@@ -4304,6 +4422,11 @@ impl<'a> Worker<'a> {
                 generated_tokens,
                 seed: Some(seed),
                 last_output_ns,
+                admitted_ns: active.carried.admitted_ns,
+                first_token_ns: active.carried.first_token_ns,
+                last_token_ns: active.carried.last_token_ns,
+                preemptions: active.carried.preemptions + 1,
+                prompt_observed: active.carried.prompt_observed,
             },
         };
         self.parked.push_back((incoming, parked));
@@ -5497,6 +5620,33 @@ fn clear_active_entry<'a>(
     Some(removed)
 }
 
+fn record_finished(
+    metrics: &super::metrics::Metrics,
+    request: &Active<'_>,
+    prompt_tokens: u64,
+    cached_tokens: u64,
+    generated_tokens: u64,
+    reason: &'static str,
+    finished_ns: u64,
+) {
+    metrics.request_finished(super::metrics::RequestTiming {
+        ingress_ns: request
+            .incoming
+            .metrics_ingress_ns
+            .unwrap_or(request.incoming.arrival_ns),
+        arrival_ns: request.incoming.arrival_ns,
+        admitted_ns: request.carried.admitted_ns,
+        first_token_ns: request.carried.first_token_ns,
+        last_token_ns: request.carried.last_token_ns,
+        finished_ns,
+        prompt_tokens,
+        cached_tokens,
+        generated_tokens,
+        preemptions: request.carried.preemptions as u64,
+        reason,
+    });
+}
+
 fn cancel_stopped(
     stopped: &[RequestHandle],
     scheduler: &mut RequestScheduler,
@@ -5708,7 +5858,7 @@ mod tests {
             step
         }
 
-        let metrics = super::super::metrics::Metrics::new(0, 0, 0, 16);
+        let metrics = super::super::metrics::Metrics::new(0, 0, 0, 16, 0);
         let mut scheduler = RequestScheduler::new(
             [5; 32],
             SchedulerLimits {
@@ -5811,11 +5961,12 @@ mod tests {
         let (first_token, first_token_ready) = oneshot::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
-        let metrics = Arc::new(super::super::metrics::Metrics::new(0, 0, 0, 16));
+        let metrics = Arc::new(super::super::metrics::Metrics::new(0, 0, 0, 16, 0));
         let outcome = RequestOutcome::new(metrics.clone(), false);
         let incoming = Incoming {
             _capacity: None,
             arrival_ns: super::super::observation::monotonic_ns(),
+            metrics_ingress_ns: None,
             publications: Default::default(),
             prompt: Prompt {
                 tokens: vec![7],
@@ -6544,7 +6695,7 @@ mod tests {
         // Deferred reader drop without output validation settles as `cancelled`
         // regardless of whether the drop precedes or follows worker completion.
         for drop_first in [false, true] {
-            let metrics = Arc::new(super::super::metrics::Metrics::new(0, 0, 0, 16));
+            let metrics = Arc::new(super::super::metrics::Metrics::new(0, 0, 0, 16, 0));
             let outcome = RequestOutcome::new(metrics.clone(), true);
             if drop_first {
                 outcome.on_reader_drop();
@@ -6560,7 +6711,7 @@ mod tests {
 
         // Direct callers (`defer_completion = false`) still count worker
         // completion as `completed` even if the reader dropped concurrently.
-        let metrics = Arc::new(super::super::metrics::Metrics::new(0, 0, 0, 16));
+        let metrics = Arc::new(super::super::metrics::Metrics::new(0, 0, 0, 16, 0));
         let outcome = RequestOutcome::new(metrics.clone(), false);
         outcome.on_reader_drop();
         outcome.record_generated();
@@ -6571,7 +6722,7 @@ mod tests {
         // Output failure settles as `failed` whether it runs before or after worker
         // completion, and blocks any subsequent worker cancellation or completion.
         for generated_first in [false, true] {
-            let metrics = Arc::new(super::super::metrics::Metrics::new(0, 0, 0, 16));
+            let metrics = Arc::new(super::super::metrics::Metrics::new(0, 0, 0, 16, 0));
             let outcome = RequestOutcome::new(metrics.clone(), true);
             if generated_first {
                 outcome.record_generated();
@@ -6611,7 +6762,7 @@ mod tests {
             for &w_op in &worker_ops {
                 for &c_op in &consumer_ops {
                     for _ in 0..128 {
-                        let metrics = Arc::new(super::super::metrics::Metrics::new(0, 0, 0, 16));
+                        let metrics = Arc::new(super::super::metrics::Metrics::new(0, 0, 0, 16, 0));
                         let outcome = RequestOutcome::new(metrics.clone(), defer_completion);
                         let barrier = Barrier::new(2);
                         std::thread::scope(|scope| {
@@ -7029,7 +7180,7 @@ mod tests {
         // 1. No Engram binding -> empty Vec and zero flare_engram_ metrics rendered.
         let none_stats = collect_engram_stats(&empty_manifest(0, None), None);
         assert!(none_stats.is_empty());
-        let mut metrics = super::super::metrics::Metrics::new(16, 16, 0, 64);
+        let mut metrics = super::super::metrics::Metrics::new(16, 16, 0, 64, 0);
         metrics.engram = none_stats;
         assert!(!metrics.render().contains("flare_engram_"));
 

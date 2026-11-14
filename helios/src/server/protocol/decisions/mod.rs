@@ -837,7 +837,7 @@ async fn score(
         let ids = prompt.logprob_token_ids.clone();
         let mut generation = state
             .model
-            .generate_for_output(vec![prompt], None)?
+            .generate_for_output(vec![prompt], None, None)?
             .remove(0);
         let mut scores = None;
         loop {

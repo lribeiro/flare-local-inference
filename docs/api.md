@@ -243,6 +243,23 @@ paused or sleeping server (`helios/src/server.rs`,
   notifies any attached host store, and returns
   `{"reset": true, "evicted_checkpoints", "evicted_pages", "evicted_snapshots", "remaining_checkpoints"}`.
 
+### Request lifecycle series
+
+The request series cover `flare_prompt_tokens_total`,
+`flare_prompt_tokens_cached_total`, `flare_request_success_total` for normal
+`stop` and `length` finishes, and histograms for prompt and generation size,
+group `n` and explicit `max_tokens`, first-token, inter-token, per-output-token,
+queue, prefill, decode, inference, end-to-end latency, prefill KV tokens, and
+preemptions per request. `flare_spec_decode_num_drafts_total`,
+`flare_spec_decode_num_draft_tokens_total`, and
+`flare_spec_decode_num_accepted_tokens_total` aggregate speculative work.
+`flare_request_success_total` excludes client cancellations and admission
+rejections, so its value equals `flare_e2e_request_latency_seconds_count`.
+Requests with only zero-token generations produce no request metrics. Running and
+waiting gauges, KV cache usage percentage, token-weighted prefix-cache counters,
+source splits, and per-position speculative counts are intentionally absent
+because Flare does not yet maintain matching accounting.
+
 ## mDNS advertisement
 
 Serving processes advertise one `_ai-gateway._tcp.local.` instance
